@@ -119,8 +119,8 @@ inline void banner() {
         sleep_ms(28);
     }
     std::cout << "\n";
-    print_center("TikTok SIM spoof  ·  DE Telekom  ·  adb DEX patcher", c::cyan);
-    print_center("v0.4.0  ·  static Windows build  ·  educational tooling", c::gray);
+    print_center("TikTok region patcher  ·  adb / DEX", c::cyan);
+    print_center("v0.5.0  ·  static Windows build  ·  educational tooling", c::gray);
     std::cout << "\n";
     hr();
     std::cout << "\n";
@@ -228,13 +228,15 @@ inline int menu(const std::string& title, const std::vector<std::string>& items)
               << std::flush;
     show_cursor();
     std::string line;
-    std::getline(std::cin, line);
+    const bool read = static_cast<bool>(std::getline(std::cin, line));
     hide_cursor();
+    if (!read) return 0;
     line = util::trim(line);
     if (line.empty()) return 1;
     try {
-        int v = std::stoi(line);
-        if (v >= 1 && v <= static_cast<int>(items.size())) return v;
+        size_t used = 0;
+        const int v = std::stoi(line, &used);
+        if (used == line.size() && v >= 1 && v <= static_cast<int>(items.size())) return v;
     } catch (...) {}
     return -1;
 }
@@ -300,10 +302,10 @@ inline void show_steps_overview() {
     const char* steps[] = {
         "Найдёт adb и устройство",
         "Снимет split-APK TikTok (com.zhiliaoapp.musically)",
-        "Найдёт BPEA TelephonyManager wrappers + hub 155y",
-        "Заглушит ISO/MCC/name → de / 26201 / Telekom",
+        "Найдёт методы определения региона в TikTok",
+        "Подставит значения выбранного региона",
         "Подпишет все splits одним ключом",
-        "Удалит stock TikTok и поставит патч",
+        "Сохранит APK и предложит установить патч",
     };
     for (int i = 0; i < 6; ++i) {
         sleep_ms(80);
@@ -312,17 +314,17 @@ inline void show_steps_overview() {
     }
 }
 
-inline void success_finale() {
+inline void success_finale(const std::string& region) {
     std::cout << "\n";
     hr(c::mint);
     print_center("✦  ПАТЧ УСТАНОВЛЕН  ✦", c::mint);
     hr(c::mint);
     std::cout << "\n";
-    ok("TikTok переустановлен: телефон теперь представляется как DE Telekom");
+    ok("Установлен патч TikTok для региона " + region);
     std::cout << "\n";
     box_line("Дальше на телефоне:", c::white);
-    box_line("  1. Включи VPN (DE / не-RU) — ДО первого открытия", c::gray);
-    box_line("  2. Открой TikTok, укажи год рождения 18+", c::gray);
+    box_line("  1. Включи VPN с выходом в выбранном регионе", c::gray);
+    box_line("  2. Открой TikTok и пройди первоначальную настройку", c::gray);
     box_line("  3. Смотри гостем или войди по почте", c::gray);
     std::cout << "\n";
     warn("Не обновляй TikTok из Play — обновление снесёт патч. После него гоняй тул снова.");

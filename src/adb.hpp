@@ -118,7 +118,6 @@ inline fs::path find_apksigner() {
             }
         }
     }
-    // jarsigner fallback marker
     return {};
 }
 
@@ -205,9 +204,7 @@ inline bool pull(const fs::path& adb, const std::string& remote, const fs::path&
 
 inline bool uninstall(const fs::path& adb, const std::string& pkg) {
     auto r = proc::run({adb.string(), "uninstall", pkg}, {}, 120000);
-    return r.ok() || r.out.find("Success") != std::string::npos ||
-           r.err.find("Success") != std::string::npos ||
-           r.out.find("DELETE_FAILED") != std::string::npos;
+    return r.ok() && util::trim(r.out) == "Success";
 }
 
 inline proc::Result install_multiple(const fs::path& adb, const std::vector<fs::path>& apks) {
@@ -235,8 +232,7 @@ inline std::string install_hint(const proc::Result& r) {
         return "Установку отклонили на экране телефона.\n"
                "Повтори и нажми «Установить» в окне, которое появится на телефоне.";
     if (has("INSTALL_FAILED_VERIFICATION_FAILURE") || has("INSTALL_FAILED_VERIFICATION_TIMEOUT"))
-        return "Заблокировал Play Protect.\n"
-               "Play Маркет → профиль → Play Защита → выключи проверку на время установки.";
+        return "Android отклонил проверку APK. Проверь сообщение на телефоне.";
     if (has("INSTALL_FAILED_MISSING_SPLIT"))
         return "Набору не хватает модулей: TikTok на телефоне был неполный.\n"
                "Поставь TikTok из Play, полистай ленту и открой чей-нибудь профиль, потом патчь заново.";

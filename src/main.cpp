@@ -36,9 +36,9 @@ static void detect_tools(Tools& t) {
     if (t.apksigner.empty()) t.apksigner = boot::find_apksigner();
     /* apksigner.bat resolves `java` through PATH/JAVA_HOME. With a portable
      * JRE that is empty, so prefer the jar and drive it with our own java. */
-    if (t.apksigner.extension() == ".bat") {
+    if (t.apksigner.extension() == ".bat" || t.apksigner.extension() == ".cmd") {
         auto jar = t.apksigner.parent_path() / "lib" / "apksigner.jar";
-        if (util::file_exists(jar)) t.apksigner = jar;
+        t.apksigner = util::file_exists(jar) ? jar : boot::find_apksigner();
     }
 
     t.zipalign = adb::find_zipalign();
@@ -109,62 +109,34 @@ static bool ensure_keystore(Tools& t) {
     return r.ok() && util::file_exists(t.keystore);
 }
 
-static bool sign_apk(Tools& t, const fs::path& in, const fs::path& out) {
-    fs::path aligned = in;
-    fs::path tmp_aligned = t.work / (in.stem().string() + "_aligned.apk");
-    if (!t.zipalign.empty()) {
-        auto zr = proc::run({
-            t.zipalign.string(), "-f", "-p", "4",
-            in.string(), tmp_aligned.string()
-        });
-        if (zr.ok() && util::file_exists(tmp_aligned))
-            aligned = tmp_aligned;
+static bool sign_apk(const Tools& t, const fs::path& in, const fs::path& out) {
+    const auto aligned = t.work / (in.stem().string() + "_aligned.apk");
+    const auto alignment = proc::run({t.zipalign.string(), "-f", "-p", "4",
+                                      in.string(), aligned.string()}, {}, 300000);
+    if (!alignment.ok()) {
+        ui::dim(util::trim(alignment.out + "\n" + alignment.err));
+        return false;
     }
 
-    if (!t.apksigner.empty()) {
-        std::vector<std::string> args;
-        if (t.apksigner.extension() == ".jar") {
-            args = {
-                t.java.string(), "-jar", t.apksigner.string(), "sign",
-                "--ks", t.keystore.string(),
-                "--ks-pass", "pass:ttunlock",
-                "--key-pass", "pass:ttunlock",
-                "--ks-key-alias", "ttunlock",
-                "--out", out.string(),
-                aligned.string()
-            };
-        } else {
-            // apksigner.bat
-            args = {
-                t.apksigner.string(), "sign",
-                "--ks", t.keystore.string(),
-                "--ks-pass", "pass:ttunlock",
-                "--key-pass", "pass:ttunlock",
-                "--ks-key-alias", "ttunlock",
-                "--out", out.string(),
-                aligned.string()
-            };
-        }
-        auto r = proc::run(args, {}, 300000);
-        return r.ok() && util::file_exists(out);
+    const std::vector<std::string> signer = {t.java.string(), "-jar", t.apksigner.string()};
+    auto args = signer;
+    args.insert(args.end(), {"sign", "--ks", t.keystore.string(), "--ks-pass", "pass:ttunlock",
+                            "--key-pass", "pass:ttunlock", "--ks-key-alias", "ttunlock",
+                            "--out", out.string(), aligned.string()});
+    const auto sign = proc::run(args, {}, 300000);
+    if (!sign.ok()) {
+        ui::dim(util::trim(sign.out + "\n" + sign.err));
+        return false;
     }
 
-    // jarsigner fallback (v1 only — may fail on modern Android)
-    fs::copy_file(aligned, out, fs::copy_options::overwrite_existing);
-    auto r = proc::run({
-        t.keytool.string().find("keytool") != std::string::npos
-            ? (t.java.parent_path() / "jarsigner.exe").string()
-            : "jarsigner",
-        "-keystore", t.keystore.string(),
-        "-storepass", "ttunlock",
-        "-keypass", "ttunlock",
-        out.string(),
-        "ttunlock"
-    });
-    return util::file_exists(out);
+    args = signer;
+    args.insert(args.end(), {"verify", out.string()});
+    const auto verify = proc::run(args, {}, 300000);
+    if (!verify.ok()) ui::dim(util::trim(verify.out + "\n" + verify.err));
+    return verify.ok();
 }
 
-static int run_full_patch(Tools& t) {
+static int run_full_patch(Tools& t, const dex::SimSpoofProfile& profile) {
     using namespace ui;
 
     section("1/6  Устройство");
@@ -212,37 +184,12 @@ static int run_full_patch(Tools& t) {
     else if (!installer.empty() && installer != "null")
         warn("Установлен не из Play (" + installer + ") — модули могут не докачаться.");
 
-    /* A full TikTok ships 30-50 splits. A thin one installs and unlocks the
-     * feed just fine — the patch lives in base.apk, which is always there.
-     * What it costs is features: profile videos and the camera need df_player
-     * and df_camera_biz, and after the resign Play will not deliver them.
-     * So this is a choice to present, not a reason to refuse. */
     bool has_player = false;
-    for (auto& p : paths) {
-        if (p.find("df_player") != std::string::npos) has_player = true;
+    for (const auto& path : paths) {
+        if (fs::path(path).filename() == "split_df_player.apk") has_player = true;
     }
-    if (paths.size() < 25 || !has_player) {
-        std::cout << "\n";
-        warn("TikTok установлен не полностью: " + std::to_string(paths.size()) +
-             " модулей" + (has_player ? "" : ", нет df_player") + ".");
-        std::cout << "\n";
-        info("Установку это не ломает: лента и регион-анлок заработают.");
-        info("Не будут работать: видео в чужих профилях, камера и съёмка.");
-        info("Докачать потом не выйдет — после патча Play модули не отдаёт.");
-        std::cout << "\n";
-        box_line("Докачать сейчас (5 минут):", c::white);
-        box_line("  открыть TikTok → полистать ленту → досмотреть 2-3 видео", c::gray);
-        box_line("  → зайти в чужой профиль → нажать «+» (камера) → Wi-Fi минуту", c::gray);
-        std::cout << "\n";
-
-        int c = menu("Что делаем", {
-            "Продолжить — нужна только лента",
-            "Выйти, докачаю модули и вернусь"
-        });
-        if (c == 2) {
-            info("Ок, ничего не трогала. Телефон как был.");
-            return 0;
-        }
+    if (!has_player) {
+        warn("В комплекте нет отдельного модуля df_player. Доступность видео в профилях зависит от сборки.");
     }
 
     section("3/6  Скачиваю APK");
@@ -274,11 +221,11 @@ static int run_full_patch(Tools& t) {
         return 1;
     }
 
-    section("4/6  Патчу SIM spoof (DEX)");
+    section("4/6  Патчу регион (DEX)");
     fs::path patched_base = t.work / "base_patched.apk";
     {
-        Spinner sp3("Сканирую classes*.dex (BPEA + region hub → DE Telekom)…");
-        auto pr = apk::patch_base_apk(base, patched_base);
+        Spinner sp3(std::string("Сканирую classes*.dex для ") + profile.label + "…");
+        auto pr = apk::patch_base_apk(base, patched_base, profile);
         sp3.stop(pr.ok, pr.ok
             ? ("Готово: " + std::to_string(pr.methods) + " methods / " +
                std::to_string(pr.classes) + " classes / " +
@@ -326,15 +273,35 @@ static int run_full_patch(Tools& t) {
         signed_apks.push_back(out);
     }
 
+    const fs::path out_keep = util::exe_dir() / "output" / t.work.filename();
+    fs::create_directories(out_keep);
+    for (const auto& p : signed_apks) {
+        fs::copy_file(p, out_keep / p.filename());
+    }
+    info("Подписанный комплект APK: " + out_keep.string());
+    info("Исходный комплект APK: " + pull_dir.string());
+
     section("6/6  Установка");
-    warn("Сейчас удалю stock TikTok — данные и вход в аккаунт сбросятся.");
+    warn("TikTok будет переустановлен. Вход, настройки и локальные черновики удалятся.");
+    if (menu("Что сделать с подписанным комплектом?", {
+        "Сохранить APK и вернуться в меню",
+        "Удалить текущий TikTok и установить патч"
+    }) != 2) return 0;
+
+    if (adb::pm_paths(t.adb, kPkg) != paths) {
+        fail("Набор APK на телефоне изменился во время подготовки. Запусти патч повторно.");
+        return 1;
+    }
     info("СМОТРИ НА ТЕЛЕФОН: появится окно «Установить приложение?» — нажми «Установить».");
     info("Если ничего не нажать, Android отменит установку сам.");
     std::cout << "\n";
     {
         Spinner spu("uninstall " + std::string(kPkg));
-        adb::uninstall(t.adb, kPkg);
-        spu.stop(true, "stock удалён");
+        if (!adb::uninstall(t.adb, kPkg)) {
+            spu.stop(false, "Удаление не прошло");
+            return 1;
+        }
+        spu.stop(true, "TikTok удалён");
     }
     {
         Spinner spi("install-multiple (" + std::to_string(signed_apks.size()) + " apk)…");
@@ -364,7 +331,7 @@ static int run_full_patch(Tools& t) {
             auto back = adb::install_multiple(t.adb, local_apks);
             if (adb::install_ok(back)) {
                 spr.stop(true, "Стоковый TikTok вернулся на место");
-                info("Телефон в исходном состоянии. Почини настройку выше и запусти патч снова.");
+                info("Исходный комплект APK переустановлен. Вход и локальные данные сброшены.");
             } else {
                 spr.stop(false, "Откат не удался");
                 warn("TikTok сейчас не установлен. Поставь его из Play Маркета.");
@@ -374,16 +341,7 @@ static int run_full_patch(Tools& t) {
         spi.stop(true, "Установлено");
     }
 
-    // copy durable artifacts next to exe
-    fs::path out_keep = util::exe_dir() / "output";
-    fs::create_directories(out_keep);
-    for (auto& p : signed_apks) {
-        std::error_code ec;
-        fs::copy_file(p, out_keep / p.filename(), fs::copy_options::overwrite_existing, ec);
-    }
-    info("Копия signed APK → " + out_keep.string());
-
-    success_finale();
+    success_finale(profile.label);
     return 0;
 }
 
@@ -406,10 +364,10 @@ static int doctor(Tools& t) {
     if (t.keytool.empty()) warn("keytool не найден");
     else ok("keytool: " + t.keytool.string());
 
-    if (t.apksigner.empty()) warn("apksigner не найден (поставлю через jarsigner v1 — хуже)");
+    if (t.apksigner.empty()) warn("apksigner не найден");
     else ok("apksigner: " + t.apksigner.string());
 
-    if (t.zipalign.empty()) warn("zipalign не найден (не критично)");
+    if (t.zipalign.empty()) warn("zipalign не найден");
     else ok("zipalign: " + t.zipalign.string());
 
     if (!t.adb.empty()) {
@@ -440,8 +398,6 @@ int main() {
     ui::banner();
 
     Tools t;
-    t.work = util::temp_work_dir() / std::to_string(util::now_ms());
-    fs::create_directories(t.work);
 
     {
         ui::Spinner sp("Ищу adb / java / build-tools…");
@@ -465,7 +421,7 @@ int main() {
             "Выход"
         });
 
-        if (choice == 6) {
+        if (choice == 0 || choice == 6) {
             ui::show_cursor();
             std::cout << "\n  " << ui::c::gray << "bye." << ui::c::reset << "\n";
             break;
@@ -500,13 +456,13 @@ int main() {
         if (choice == 5) {
             ui::section("About");
             ui::box_line("TT-UNLOCK — client SIM spoof for stock TikTok");
-            ui::box_line("Profile: DE Telekom  (de / 26201 / Telekom)");
-            ui::box_line("BPEA leaves (static, no try/catch) + hub 155y");
+            ui::box_line("Регионы: Германия (DE), США (US), Великобритания (GB)");
+            ui::box_line("Проверяемая сборка TikTok: 48.0.4 (2024800040)");
             ui::box_line("Does not hardcode store_region / account region");
             ui::box_line("Google login usually dies (Play Integrity / resign)");
             ui::box_line("Educational tooling. Ban risk is on you.");
             ui::box_line("Auto-installs adb / build-tools / JRE when missing");
-            ui::box_line("Static MinGW · C++17 · miniz · WinHTTP  ·  v0.4.0");
+            ui::box_line("Static MinGW · C++17 · miniz · WinHTTP  ·  v0.5.0");
             ui::pause();
             ui::banner();
             continue;
@@ -518,9 +474,15 @@ int main() {
                 ui::banner();
                 continue;
             }
-            ui::checklist_permissions();
-            ui::pause("Enter = поехали патчить…");
-            int rc = run_full_patch(t);
+            std::vector<std::string> regions;
+            for (const auto& profile : dex::kProfiles) regions.emplace_back(profile.label);
+            regions.emplace_back("Назад");
+            const int selected = ui::menu("Регион TikTok", regions);
+            if (selected < 1 || static_cast<size_t>(selected) >= regions.size()) continue;
+
+            t.work = util::temp_work_dir() / (std::to_string(util::now_ms()) + "-" +
+                    std::to_string(GetCurrentProcessId()));
+            int rc = run_full_patch(t, dex::kProfiles[selected - 1]);
             if (rc != 0) ui::fail("Пайплайн завершился с ошибкой.");
             ui::pause();
             ui::banner();

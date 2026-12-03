@@ -1,27 +1,13 @@
 #pragma once
-/* Surgical DEX SIM spoof — ReVanced/Morphe-style, stock TikTok only.
- *
- * Default profile (DE Telekom):
- *   country ISO   → "de"  (TelephonyManager style)
- *   MCC+MNC       → "26201"  (numeric only — never "de")
- *   operator name → "Telekom"
- *   region hub    → "DE" when present (155y uppercases carrier ISO)
- *
- * What we patch (safe on 46.4.x ART):
- *  1. BPEA leaf wrappers tagged TelephonyManager_* / bpea-get* that are
- *     public static, return String, and have tries_size == 0.
- *  2. Region hub LX/155y (or C4936155y): static String getters (LIZ/LJ/…).
- *
- * What we deliberately skip (crash / CDN / search regressions):
- *  - Outer BPEA methods with try/catch (embed the same tag for findCert)
- *  - string_ids relocation / random digit string rewrite
- *  - Hardcoding store_region / app_region / account region query params
- *
- * MCC/name stubs only apply when the target string already exists in that dex.
+/* Patch TikTok's client-side SIM wrappers and region getters in place.
+ * Each DEX uses its own string pool. Only exact values from the selected
+ * profile are used, so an unavailable operator string cannot mix regions.
  */
 #include "util.hpp"
 #include <cstring>
 #include <cstdint>
+#include <initializer_list>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -34,6 +20,8 @@ struct PatchReport {
     int dex_files_scanned = 0;
     int methods_stubbed = 0;
     int classes_hit = 0;
+    int country_methods = 0;
+    int region_getters = 0;
     std::vector<std::string> notes;
     bool ok() const { return methods_stubbed > 0; }
 };
@@ -63,17 +51,9 @@ inline uint32_t read_uleb128(const uint8_t* data, size_t size, size_t& off) {
         result |= uint32_t(b & 0x7f) << shift;
         if ((b & 0x80) == 0) break;
         shift += 7;
-        if (shift > 35) break;
+        if (shift >= 35) break;
     }
     return result;
-}
-
-inline void write_uleb128(std::vector<uint8_t>& out, uint32_t v) {
-    while (v > 0x7fu) {
-        out.push_back(uint8_t((v & 0x7fu) | 0x80u));
-        v >>= 7;
-    }
-    out.push_back(uint8_t(v));
 }
 
 inline std::string read_mutf8(const uint8_t* data, size_t size, size_t off) {
@@ -157,87 +137,61 @@ struct DexView {
     }
 };
 
-// Find existing string, or repurpose a same-length all-digit string by
-// overwriting its MUTF-8 payload in place (no string_ids relocation).
-// Relocating string_ids to EOF made ART throw NoClassDefFoundError on 46.4.3.
-inline bool ensure_string(DexView& dex, const std::string& s, uint32_t& out_idx) {
-    if (auto id = dex.find_string(s)) {
-        out_idx = *id;
-        return true;
-    }
-    if (s.empty() || s.size() > 64) return false;
-
-    // Prefer repurposing pure-digit strings of the same length (MCC-like).
-    for (uint32_t i = 0; i < dex.string_ids_size; ++i) {
-        auto cur = dex.string_at(i);
-        if (cur.size() != s.size()) continue;
-        bool digits = true;
-        for (char c : cur) {
-            if (c < '0' || c > '9') { digits = false; break; }
-        }
-        if (!digits) continue;
-
-        size_t off = ru32(dex.data.data() + dex.string_ids_off + i * 4u);
-        if (off >= dex.data.size()) continue;
-        size_t o = off;
-        (void)read_uleb128(dex.data.data(), dex.data.size(), o);
-        if (o + s.size() >= dex.data.size()) continue;
-        // same uleb length encoding for equal sizes < 128
-        for (size_t k = 0; k < s.size(); ++k)
-            dex.data[o + k] = static_cast<uint8_t>(s[k]);
-        out_idx = i;
-        return true;
-    }
-    return false;
-}
-
-// Early-return String: const-string v0, X / return-object v0
-// Leave rest of bytecode / tries / debug intact (ART verifier).
-inline bool stub_return_string(std::vector<uint8_t>& data, uint32_t code_off, uint32_t str_idx) {
-    if (code_off == 0 || code_off + 16 > data.size()) return false;
+// Replace whole instructions while preserving code_item size and registers.
+inline bool stub_return_string(std::vector<uint8_t>& data, uint32_t code_off, uint32_t str_idx,
+                               uint32_t prefix_units = 0) {
+    if (code_off == 0 || size_t(code_off) + 16 > data.size()) return false;
     uint8_t* base = data.data() + code_off;
-    uint16_t registers_size = ru16(base + 0);
-    uint16_t ins_size = ru16(base + 2);
-    uint32_t insns_size = ru32(base + 12);
-    const bool jumbo = str_idx > 0xFFFFu;
-    const uint32_t need = jumbo ? 4u : 3u;
-    if (insns_size < need) return false;
-    if (code_off + 16 + insns_size * 2u > data.size()) return false;
-
-    if (registers_size < 1)
-        wu16(base + 0, static_cast<uint16_t>(ins_size + 1));
-
-    const uint8_t v = 0;
-    uint8_t* insns = base + 16;
-    if (jumbo) {
-        wu16(insns + 0, static_cast<uint16_t>(0x001b | (uint16_t(v) << 8)));
-        wu16(insns + 2, static_cast<uint16_t>(str_idx & 0xffff));
-        wu16(insns + 4, static_cast<uint16_t>((str_idx >> 16) & 0xffff));
-        wu16(insns + 6, static_cast<uint16_t>(0x0011 | (uint16_t(v) << 8)));
-    } else {
-        wu16(insns + 0, static_cast<uint16_t>(0x001a | (uint16_t(v) << 8)));
-        wu16(insns + 2, static_cast<uint16_t>(str_idx & 0xffff));
-        wu16(insns + 4, static_cast<uint16_t>(0x0011 | (uint16_t(v) << 8)));
+    const uint32_t insns_size = ru32(base + 12);
+    const bool jumbo = str_idx > 0xffffu;
+    const uint32_t required = jumbo ? 4u : 3u;
+    const uint16_t tries = ru16(base + 6);
+    const uint32_t units = prefix_units ? prefix_units : insns_size;
+    if (ru16(base) == 0 || units < required || units > insns_size ||
+        insns_size > (data.size() - code_off - 16) / 2) return false;
+    if (tries != 0) {
+        if (!prefix_units) return false;
+        const size_t table = size_t(code_off) + 16 + (size_t(insns_size) + (insns_size & 1u)) * 2;
+        if (table + size_t(tries) * 8 > data.size()) return false;
+        for (uint16_t i = 0; i < tries; ++i) {
+            if (ru32(data.data() + table + i * 8) < prefix_units) return false;
+        }
     }
+
+    wu32(base + 8, 0); // original debug positions no longer describe the code
+    uint8_t* insns = base + 16;
+    std::fill_n(insns, size_t(units) * 2, uint8_t{0});
+    wu16(insns, jumbo ? 0x001b : 0x001a); // const-string[/jumbo] v0
+    wu16(insns + 2, static_cast<uint16_t>(str_idx));
+    if (jumbo) wu16(insns + 4, static_cast<uint16_t>(str_idx >> 16));
+    wu16(insns + (units - 1) * 2, 0x0011); // return-object v0
     return true;
 }
 
-inline bool code_has_const_string(const std::vector<uint8_t>& data, uint32_t code_off,
+// Two 48.0.4 region getters have catch tables. Their verified entry blocks
+// end before the first protected range. Preserve the remaining instructions,
+// handler offsets and code_item size.
+inline uint32_t region_prefix_48(const std::vector<uint8_t>& data, uint32_t code_off,
+                                 const std::string& method) {
+    if (data.size() - code_off < 26) return 0;
+    const auto* base = data.data() + code_off;
+    if (ru16(base + 6) != 1 || ru32(base + 12) < 5) return 0;
+    const auto* code = base + 16;
+    if (method == "LIZLLL" && ru16(code) == 0x0071 && code[6] == 0x0c) return 4;
+    if (method == "LJ" && code[0] == 0x62 && ru16(code + 4) == 0x106e) return 5;
+    return 0;
+}
+
+inline bool code_starts_with_tag(const std::vector<uint8_t>& data, uint32_t code_off,
                                   const std::set<uint32_t>& string_idxs) {
-    if (code_off == 0 || code_off + 16 > data.size() || string_idxs.empty()) return false;
+    if (code_off == 0 || size_t(code_off) + 16 > data.size() || string_idxs.empty()) return false;
     const uint8_t* base = data.data() + code_off;
     uint32_t insns_size = ru32(base + 12);
-    if (code_off + 16 + insns_size * 2u > data.size()) return false;
-    const uint16_t* insns = reinterpret_cast<const uint16_t*>(base + 16);
-    for (uint32_t i = 0; i + 1 < insns_size; ++i) {
-        uint8_t op = insns[i] & 0xff;
-        if (op == 0x1a) {
-            if (string_idxs.count(insns[i + 1])) return true;
-        } else if (op == 0x1b && i + 2 < insns_size) {
-            uint32_t idx = uint32_t(insns[i + 1]) | (uint32_t(insns[i + 2]) << 16);
-            if (string_idxs.count(idx)) return true;
-        }
-    }
+    if (insns_size > (data.size() - code_off - 16) / 2) return false;
+    // The verified BPEA leaf starts by loading its TelephonyManager tag.
+    const uint8_t* first = base + 16;
+    if (insns_size >= 2 && first[0] == 0x1a) return string_idxs.count(ru16(first + 2)) != 0;
+    if (insns_size >= 3 && first[0] == 0x1b) return string_idxs.count(ru32(first + 2)) != 0;
     return false;
 }
 
@@ -292,246 +246,131 @@ inline void fix_dex_checksum(std::vector<uint8_t>& data) {
     wu32(data.data() + 8, (b << 16) | a);
 }
 
-// Default spoof profile: DE Telekom (same as TikTokSimSpoof / Morphe presets).
 struct SimSpoofProfile {
-    const char* country_iso = "de";   // TelephonyManager style lowercase
-    const char* mcc_mnc     = "26201";
-    const char* op_name     = "Telekom";
+    const char* country_iso;
+    const char* region;
+    const char* mcc_mnc;
+    const char* op_name;
+    const char* label;
 };
 
-inline PatchReport patch_dex(std::vector<uint8_t>& buf, const std::string& label) {
-    PatchReport rep;
-    rep.dex_files_scanned = 1;
+inline constexpr SimSpoofProfile kProfiles[] = {
+    {"de", "DE", "26201", "Telekom", "Германия (DE)"},
+    {"us", "US", "310260", "T-Mobile", "США (US)"},
+    {"gb", "GB", "23415", "Vodafone", "Великобритания (GB)"},
+};
+
+inline PatchReport patch_dex(std::vector<uint8_t>& buf, const std::string& label,
+                             const SimSpoofProfile& profile = kProfiles[0]) {
+    PatchReport report;
+    report.dex_files_scanned = 1;
     DexView dex;
     dex.data.swap(buf);
     if (!dex.parse()) {
-        rep.notes.push_back(label + ": not a dex");
+        report.notes.push_back(label + ": not a dex");
         buf.swap(dex.data);
-        return rep;
+        return report;
     }
 
-    SimSpoofProfile prof;
-
-    // Resolve spoof strings. Prefer exact profile; fall back to common ISO tokens.
-    uint32_t iso_idx = 0, iso_upper_idx = 0, mcc_idx = 0, name_idx = 0;
-    bool have_iso = false, have_iso_upper = false, have_mcc = false, have_name = false;
-
-    if (auto id = dex.find_string(prof.country_iso)) {
-        iso_idx = *id; have_iso = true;
-    } else if (auto id = dex.find_string("DE")) {
-        iso_idx = *id; have_iso = true;
-    } else if (auto id = dex.find_string("US")) {
-        iso_idx = *id; have_iso = true;
-    }
-
-    if (auto id = dex.find_string("DE")) {
-        iso_upper_idx = *id; have_iso_upper = true;
-    } else if (have_iso) {
-        iso_upper_idx = iso_idx; have_iso_upper = true;
-    }
-
-    if (!have_iso) {
-        rep.notes.push_back(label + ": no country ISO string");
-        buf.swap(dex.data);
-        return rep;
-    }
-
-    // Tag → which spoof value to return
-    enum class SpoofKind { Iso, Mcc, Name };
-    std::vector<std::pair<const char*, SpoofKind>> tag_map = {
-        // country ISO
-        {"bpea-getSimCountryIso", SpoofKind::Iso},
-        {"bpea-getNetworkCountryIso", SpoofKind::Iso},
-        {"TelephonyManager_getSimCountryIso", SpoofKind::Iso},
-        {"TelephonyManager_getNetworkCountryIso", SpoofKind::Iso},
-        // MCC+MNC (numeric — never "de")
-        {"bpea-getSimOperator", SpoofKind::Mcc},
-        {"bpea-getNetworkOperator", SpoofKind::Mcc},
-        {"TelephonyManager_getSimOperator", SpoofKind::Mcc},
-        {"TelephonyManager_getNetworkOperator", SpoofKind::Mcc},
-        // operator display name
-        {"bpea-getSimOperatorName", SpoofKind::Name},
-        {"bpea-getNetworkOperatorName", SpoofKind::Name},
-        {"TelephonyManager_getSimOperatorName", SpoofKind::Name},
-        {"TelephonyManager_getNetworkOperatorName", SpoofKind::Name},
+    struct Target {
+        std::optional<uint32_t> value;
+        std::set<uint32_t> tags;
+        int patched = 0;
     };
-
-    std::set<uint32_t> tags_iso, tags_mcc, tags_name;
-    bool need_mcc = false, need_name = false;
-    for (auto& [tag, kind] : tag_map) {
-        if (auto id = dex.find_string(tag)) {
-            if (kind == SpoofKind::Iso) tags_iso.insert(*id);
-            else if (kind == SpoofKind::Mcc) { tags_mcc.insert(*id); need_mcc = true; }
-            else if (kind == SpoofKind::Name) { tags_name.insert(*id); need_name = true; }
+    Target country{dex.find_string(profile.country_iso), {}};
+    Target mcc{dex.find_string(profile.mcc_mnc), {}};
+    Target name{dex.find_string(profile.op_name), {}};
+    Target region{dex.find_string(profile.region), {}};
+    auto add_tags = [&](Target& target, std::initializer_list<const char*> tags) {
+        if (!target.value) return;
+        for (auto tag : tags) {
+            if (auto id = dex.find_string(tag)) target.tags.insert(*id);
         }
-    }
-
-    // MCC/name only when the exact (or known-good) string already lives in this dex.
-    // In-place digit rewrite / string_ids inject caused NoClassDefFoundError on 46.4.3.
-    if (need_mcc) {
-        static const char* kMccCandidates[] = {
-            "26201", "26202", "26203", "26207", "31026", "310260", "23415", "20801"
-        };
-        for (auto* cand : kMccCandidates) {
-            if (auto id = dex.find_string(cand)) {
-                // Prefer exact profile length (5 for DE Telekom 26201).
-                if (std::string(cand) == prof.mcc_mnc || std::strlen(cand) == std::strlen(prof.mcc_mnc)) {
-                    mcc_idx = *id; have_mcc = true;
-                    if (std::string(cand) == prof.mcc_mnc) break;
-                }
-            }
-        }
-        if (!have_mcc) {
-            if (auto id = dex.find_string(prof.mcc_mnc)) {
-                mcc_idx = *id; have_mcc = true;
-            }
-        }
-    }
-    if (!have_mcc) tags_mcc.clear();
-
-    if (need_name) {
-        static const char* kNameCandidates[] = {
-            "Telekom", "T-Mobile", "Vodafone", "O2", "Orange"
-        };
-        for (auto* cand : kNameCandidates) {
-            if (auto id = dex.find_string(cand)) {
-                name_idx = *id; have_name = true;
-                if (std::string(cand) == prof.op_name) break;
-            }
-        }
-    }
-    if (!have_name) tags_name.clear();
-
-    // Region hub class (carrier_region cascade)
-    std::set<uint32_t> force_classes;
-    for (uint32_t i = 0; i < dex.type_ids_size; ++i) {
-        auto t = dex.type_name(i);
-        if (t == "LX/155y;" || t == "LX/C4936155y;")
-            force_classes.insert(i);
-    }
-
-    // code_off → string index to return
-    std::vector<std::pair<uint32_t, uint32_t>> stubs;
-    std::set<uint32_t> classes_touched;
-    int n_iso = 0, n_mcc = 0, n_name = 0, n_hub = 0;
-
-    auto add_stub = [&](uint32_t code_off, uint32_t class_idx, uint32_t str_idx, int* counter) {
-        stubs.emplace_back(code_off, str_idx);
-        classes_touched.insert(class_idx);
-        if (counter) (*counter)++;
     };
+    add_tags(country, {"TelephonyManager_getSimCountryIso", "TelephonyManager_getNetworkCountryIso",
+                       "bpea-getSimCountryIso", "bpea-getNetworkCountryIso"});
+    add_tags(mcc, {"TelephonyManager_getSimOperator", "TelephonyManager_getNetworkOperator",
+                   "bpea-getSimOperator", "bpea-getNetworkOperator"});
+    add_tags(name, {"TelephonyManager_getSimOperatorName", "TelephonyManager_getNetworkOperatorName",
+                    "bpea-getSimOperatorName", "bpea-getNetworkOperatorName"});
 
+    const std::set<std::string> hub_methods{"LIZ", "LIZIZ", "LIZJ", "LIZLLL", "LJ", "LJFF"};
+    std::set<uint32_t> patched_offsets;
     for (uint32_t c = 0; c < dex.class_defs_size; ++c) {
-        size_t coff = dex.class_defs_off + c * 32u;
+        const size_t coff = size_t(dex.class_defs_off) + size_t(c) * 32;
         if (coff + 32 > dex.data.size()) break;
-        uint32_t class_idx = ru32(dex.data.data() + coff + 0);
-        uint32_t class_data_off = ru32(dex.data.data() + coff + 24);
-        if (!class_data_off) continue;
-
-        size_t o = class_data_off;
-        uint32_t sf = read_uleb128(dex.data.data(), dex.data.size(), o);
-        uint32_t inf = read_uleb128(dex.data.data(), dex.data.size(), o);
-        uint32_t dm = read_uleb128(dex.data.data(), dex.data.size(), o);
-        uint32_t vm = read_uleb128(dex.data.data(), dex.data.size(), o);
-        for (uint32_t i = 0; i < sf + inf; ++i) {
-            read_uleb128(dex.data.data(), dex.data.size(), o);
-            read_uleb128(dex.data.data(), dex.data.size(), o);
+        const uint32_t class_idx = ru32(dex.data.data() + coff);
+        size_t offset = ru32(dex.data.data() + coff + 24);
+        if (!offset || offset >= dex.data.size()) continue;
+        auto next = [&] { return read_uleb128(dex.data.data(), dex.data.size(), offset); };
+        const uint32_t static_fields = next();
+        const uint32_t instance_fields = next();
+        const uint32_t direct_methods = next();
+        const uint32_t virtual_methods = next();
+        for (size_t i = 0; i < size_t(static_fields) + instance_fields && offset < dex.data.size(); ++i) {
+            next(); // field_idx_diff
+            next(); // access_flags
         }
 
-        struct Meth {
-            uint32_t code_off;
-            uint32_t access;
-            bool returns_string;
-            std::string name;
+        const auto type = dex.type_name(class_idx);
+        // 48.0.4 moved the 46.4.x region getters from X.155y to X.03vN.
+        const bool hub = region.value &&
+            (type == "LX/03vN;" || type == "LX/155y;" || type == "LX/C4936155y;");
+        std::map<std::string, uint32_t> getters;
+        bool class_changed = false;
+        auto patch = [&](uint32_t code_off, Target& target, uint32_t prefix_units = 0) {
+            if (patched_offsets.count(code_off) ||
+                !stub_return_string(dex.data, code_off, *target.value, prefix_units)) return;
+            patched_offsets.insert(code_off);
+            ++target.patched;
+            class_changed = true;
         };
-        std::vector<Meth> meths;
-
-        auto walk = [&](uint32_t n) {
-            uint32_t mi = 0;
-            for (uint32_t i = 0; i < n; ++i) {
-                mi += read_uleb128(dex.data.data(), dex.data.size(), o);
-                uint32_t access = read_uleb128(dex.data.data(), dex.data.size(), o);
-                uint32_t code_off = read_uleb128(dex.data.data(), dex.data.size(), o);
-                if (!code_off) continue;
-                auto mid = dex.method_id(mi);
-                bool rs = dex.proto_returns_string(mid.proto_idx);
-                std::string mname = dex.string_at(mid.name_idx);
-                meths.push_back({code_off, access, rs, mname});
-
-                // BPEA leaf helpers only:
-                //  - must return String
-                //  - must be static (wrappers are static)
-                //  - tries_size == 0  (outer methods with try/catch also embed the
-                //    tag string for findCert(); early-return stubs there crash ART
-                //    with ClassNotFound on unrelated types — verified on 46.4.3)
-                if (!rs) continue;
-                if ((access & 0x8) == 0) continue; // ACC_STATIC
-                if (code_off + 16 > dex.data.size()) continue;
-                uint16_t tries = ru16(dex.data.data() + code_off + 6);
-                if (tries != 0) continue;
-
-                if (code_has_const_string(dex.data, code_off, tags_iso)) {
-                    add_stub(code_off, class_idx, iso_idx, &n_iso);
-                } else if (have_mcc && code_has_const_string(dex.data, code_off, tags_mcc)) {
-                    add_stub(code_off, class_idx, mcc_idx, &n_mcc);
-                } else if (have_name && code_has_const_string(dex.data, code_off, tags_name)) {
-                    add_stub(code_off, class_idx, name_idx, &n_name);
+        auto walk = [&](uint32_t count) {
+            uint32_t index = 0;
+            for (uint32_t i = 0; i < count && offset < dex.data.size(); ++i) {
+                index += next();
+                const uint32_t access = next();
+                const uint32_t code_off = next();
+                if (!(access & 0x8) || !code_off || size_t(code_off) + 16 > dex.data.size()) continue;
+                const auto method = dex.method_id(index);
+                if (!dex.proto_returns_string(method.proto_idx)) continue;
+                if (hub && ru16(dex.data.data() + code_off + 2) == 0) {
+                    const auto method_name = dex.string_at(method.name_idx);
+                    if (hub_methods.count(method_name)) getters.emplace(method_name, code_off);
                 }
-            }
-        };
-        walk(dm);
-        walk(vm);
-
-        // 155y region hub: force country ISO on static String getters (no try/catch).
-        if (force_classes.count(class_idx) && meths.size() >= 4 && meths.size() <= 40) {
-            static const char* kNames[] = {
-                "LIZ", "LIZIZ", "LIZJ", "LIZLLL", "LJ", "LJFF", "getSimCountry",
-                "getCarrierRegion", "getSysRegion", "getRegion", "getOpRegion"
-            };
-            uint32_t hub_str = have_iso_upper ? iso_upper_idx : iso_idx;
-            for (auto& m : meths) {
-                if (!(m.access & 0x8) || !m.returns_string) continue;
-                if (m.code_off + 16 > dex.data.size()) continue;
-                if (ru16(dex.data.data() + m.code_off + 6) != 0) continue; // tries_size
-                for (auto* kn : kNames) {
-                    if (m.name == kn) {
-                        add_stub(m.code_off, class_idx, hub_str, &n_hub);
+                if (ru16(dex.data.data() + code_off + 6) != 0) continue;
+                for (auto* target : {&country, &mcc, &name}) {
+                    if (code_starts_with_tag(dex.data, code_off, target->tags)) {
+                        patch(code_off, *target);
                         break;
                     }
                 }
             }
+        };
+        walk(direct_methods);
+        walk(virtual_methods);
+        if (getters.size() == hub_methods.size()) {
+            for (const auto& [method, code_off] : getters) {
+                const uint32_t prefix = type == "LX/03vN;"
+                    ? region_prefix_48(dex.data, code_off, method) : 0;
+                patch(code_off, region, prefix);
+            }
         }
+        if (class_changed) ++report.classes_hit;
     }
 
-    // Dedup code_offs (same method may match twice)
-    std::set<uint32_t> seen;
-    int stubbed = 0;
-    for (auto& [code_off, str_idx] : stubs) {
-        if (!seen.insert(code_off).second) continue;
-        if (stub_return_string(dex.data, code_off, str_idx)) stubbed++;
-    }
-
-    if (stubbed > 0)
+    report.country_methods = country.patched;
+    report.region_getters = region.patched;
+    report.methods_stubbed = static_cast<int>(patched_offsets.size());
+    if (report.ok()) {
         fix_dex_checksum(dex.data);
-
-    buf.swap(dex.data);
-    rep.methods_stubbed = stubbed;
-    rep.classes_hit = static_cast<int>(classes_touched.size());
-    if (stubbed) {
-        rep.notes.push_back(
-            label + ": SIM spoof stubbed " + std::to_string(stubbed) +
-            " method(s) in " + std::to_string(classes_touched.size()) +
-            " class(es) [iso=" + std::to_string(n_iso) +
-            " mcc=" + std::to_string(n_mcc) +
-            " name=" + std::to_string(n_name) +
-            " hub=" + std::to_string(n_hub) +
-            " mcc_str=" + (have_mcc ? "1" : "0") +
-            " name_str=" + (have_name ? "1" : "0") +
-            "]");
-    } else {
-        rep.notes.push_back(label + ": no SIM targets");
+        report.notes.push_back(label + ": " + profile.region + " [SIM ISO=" +
+            std::to_string(country.patched) + ", MCC/MNC=" + std::to_string(mcc.patched) +
+            ", operator=" + std::to_string(name.patched) + ", region=" +
+            std::to_string(region.patched) + "]");
     }
-    return rep;
+    buf.swap(dex.data);
+    return report;
 }
 
 } // namespace dex

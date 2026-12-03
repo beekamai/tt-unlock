@@ -14,6 +14,8 @@ struct PatchApkResult {
     int methods = 0;
     int classes = 0;
     int dex_patched = 0;
+    int country_methods = 0;
+    int region_getters = 0;
     std::vector<std::string> log;
     fs::path out_apk;
 };
@@ -71,7 +73,8 @@ inline bool replace_dex_in_zip(const fs::path& zip_path,
     return ok == MZ_TRUE;
 }
 
-inline PatchApkResult patch_base_apk(const fs::path& base_apk, const fs::path& out_apk) {
+inline PatchApkResult patch_base_apk(const fs::path& base_apk, const fs::path& out_apk,
+                                     const dex::SimSpoofProfile& profile = dex::kProfiles[0]) {
     PatchApkResult r;
     r.out_apk = out_apk;
 
@@ -98,19 +101,21 @@ inline PatchApkResult patch_base_apk(const fs::path& base_apk, const fs::path& o
         std::vector<uint8_t> buf(static_cast<uint8_t*>(p), static_cast<uint8_t*>(p) + sz);
         mz_free(p);
 
-        auto rep = dex::patch_dex(buf, name);
+        auto rep = dex::patch_dex(buf, name, profile);
         for (auto& note : rep.notes) r.log.push_back(note);
         if (rep.methods_stubbed > 0) {
             repl[name] = std::move(buf);
             r.methods += rep.methods_stubbed;
             r.classes += rep.classes_hit;
             r.dex_patched++;
+            r.country_methods += rep.country_methods;
+            r.region_getters += rep.region_getters;
         }
     }
     mz_zip_reader_end(&zip);
 
-    if (repl.empty()) {
-        r.log.push_back("no dex methods patched — TikTok layout may have changed");
+    if (r.country_methods == 0 && r.region_getters == 0) {
+        r.log.push_back("no country or region getters patched — TikTok layout may have changed");
         return r;
     }
 
